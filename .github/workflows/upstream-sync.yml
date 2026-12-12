@@ -1,0 +1,79 @@
+name: Sync upstream stable release
+
+on:
+  schedule:
+    - cron: '17 9 * * *'
+      timezone: Asia/Shanghai
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream-stable-sync
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'yechw/qiaomu-clipper' && github.ref == 'refs/heads/custom'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      changed: ${{ steps.prepare.outputs.changed }}
+      main: ${{ steps.prepare.outputs.main }}
+      custom: ${{ steps.prepare.outputs.custom }}
+      release: ${{ steps.prepare.outputs.release }}
+      tree: ${{ steps.prepare.outputs.tree }}
+    steps:
+      - name: Find latest upstream stable release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/joeseesun/qiaomu-clipper/releases/latest --jq '.tag_name')
+          [[ $tag =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::Unexpected stable release tag'; exit 1; }
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge release into a detached checkout
+        id: prepare
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: bash scripts/sync-upstream-release.sh prepare "$RELEASE_TAG"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.prepare.outputs.changed == 'true'
+        with:
+          node-version: 24
+      - name: Test and build
+        if: steps.prepare.outputs.changed == 'true'
+        run: |
+          npm ci
+          npm test
+          npx tsc --noEmit
+          python3 -m unittest discover -s native -p 'test_*.py'
+          npm run build:store
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Push the verified update
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          TESTED_MAIN: ${{ needs.verify.outputs.main }}
+          TESTED_CUSTOM: ${{ needs.verify.outputs.custom }}
+          TESTED_RELEASE: ${{ needs.verify.outputs.release }}
+          TESTED_TREE: ${{ needs.verify.outputs.tree }}
+        run: bash scripts/sync-upstream-release.sh publish "$RELEASE_TAG"
