@@ -932,6 +932,19 @@
       ]
     },
     {
+      "id": "prevent-blank-clips",
+      "title": "剪藏忽略网页快照中的临时影子 DOM 属性，模板超限时停止保存",
+      "origin": "custom branch",
+      "files": [
+        "src/content.ts",
+        "src/core/popup.ts",
+        "src/utils/template-compiler.ts"
+      ],
+      "tests": [
+        "src/utils/template-integration.test.ts"
+      ]
+    },
+    {
       "id": "token-plan-native-tools",
       "title": "Token Plan 原生搜索、抓取、计算和图片工具，思考关闭及只读历史兼容",
       "origin": "PR #97 with official capability and readonly fixes",

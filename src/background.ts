@@ -945,14 +945,8 @@ browser.commands.onCommand.addListener(async (command, tab) => {
 		await openAiSidebar({ tabId: tab.id });
 		return;
 	}
-	if (command === 'quick_clip') {
-		if (tab?.id) {
-			openPopup();
-			setTimeout(() => {
-				browser.runtime.sendMessage({action: "triggerQuickClip"})
-					.catch(error => console.error("Failed to send quick clip message:", error));
-			}, 500);
-		}
+	if (command === 'quick_clip' && tab?.id) {
+		await runTripleKeyAction('clip', tab.id);
 	}
 	if (command === "toggle_highlighter" && tab?.id) {
 		await toggleHighlighterMode(tab.id);

@@ -173,6 +173,15 @@ describe('Template filter compatibility', () => {
 });
 
 describe('Template diagnostics', () => {
+	test('rejects a render whose input exceeds the value limit', async () => {
+		await expect(compileTemplate(
+			0,
+			'{{title}}',
+			{ '{{title}}': 'Article', '{{fullHtml}}': 'x'.repeat(5_000_001) },
+			'https://example.com',
+		)).rejects.toThrow('Template exceeded maxValueLength');
+	});
+
 	test('surfaces non-fatal Knap filter warnings', async () => {
 		const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 

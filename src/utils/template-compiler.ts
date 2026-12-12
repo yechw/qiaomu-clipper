@@ -2,7 +2,7 @@
 // This module provides the main entry point for template compilation,
 // integrating the AST-based renderer with the variable processors.
 
-import { createEngine } from 'knap';
+import { createEngine, TemplateRenderError } from 'knap';
 import { clipperFilters, type ClipperTemplateContext } from './filters';
 import { processSimpleVariable } from './variables/simple';
 import { processSelector, resolveSelector } from './variables/selector';
@@ -248,7 +248,13 @@ export async function compileTemplate(
 		resolveVariable,
 	});
 
-	// Log any errors (but don't fail - return partial output)
+	// A limit failure discards all output. Let callers report it instead of
+	// treating empty fields as a successfully rendered note.
+	if (result.errors.some(error => error.code === 'LIMIT_EXCEEDED')) {
+		throw new TemplateRenderError(result.errors);
+	}
+
+	// Other diagnostics may still accompany usable partial output.
 	if (result.errors.length > 0) {
 		console.error('Template compilation errors:', result.errors.map(e => `Line ${e.line}: ${e.message}`).join('; '));
 	}

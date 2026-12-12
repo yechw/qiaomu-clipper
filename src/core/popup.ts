@@ -38,6 +38,8 @@ interface ReaderModeResponse {
 
 let pendingQiaomuClip: QiaomuClip | null = null;
 let clipInProgress = false;
+let clipFieldsReady = false;
+let fieldRefresh = 0;
 let nativeLocalSave = false;
 let pendingLocalSave: LocalSavePayload | null = null;
 let loadedSettings: Settings;
@@ -51,15 +53,15 @@ const isSidePanel = window.location.pathname.includes('side-panel.html');
 const urlParams = new URLSearchParams(window.location.search);
 const isIframe = urlParams.get('context') === 'iframe';
 
-// Memoize compileTemplate with a short expiration and URL-sensitive key
+// Reuse compiled fields only within the same refresh of the page variables.
 const memoizedCompileTemplate = memoizeWithExpiration(
-	async (tabId: number, template: string, variables: { [key: string]: string }, currentUrl: string) => {
+	async (tabId: number, template: string, variables: { [key: string]: string }, currentUrl: string, _refresh: number) => {
 		return compileTemplate(tabId, template, variables, currentUrl);
 	},
 	{
 		expirationMs: 5000,
-		keyFn: (tabId: number, template: string, variables: { [key: string]: string }, currentUrl: string) =>
-			`${tabId}-${template}-${currentUrl}`
+		keyFn: (tabId: number, template: string, _variables: { [key: string]: string }, currentUrl: string, refresh: number) =>
+			`${refresh}-${tabId}-${template}-${currentUrl}`
 	}
 );
 
@@ -255,16 +257,8 @@ function setupStorageListeners() {
 }
 
 function setupMessageListeners() {
-	browser.runtime.onMessage.addListener((request: any, sender: browser.Runtime.MessageSender, sendResponse: (response?: any) => void) => {
-		if (request.action === "triggerQuickClip") {
-			handleClipObsidian().then(() => {
-				sendResponse({success: true});
-			}).catch((error) => {
-				console.error('Error in handleClipObsidian:', error);
-				sendResponse({success: false, error: error.message});
-			});
-			return true;
-		} else if (request.action === "tabUrlChanged") {
+	browser.runtime.onMessage.addListener((request: any) => {
+		if (request.action === "tabUrlChanged") {
 			if (request.tabId === currentTabId) {
 				if (currentTabId !== undefined) {
 					refreshFields(currentTabId);
@@ -273,6 +267,8 @@ function setupMessageListeners() {
 		} else if (request.action === "activeTabChanged") {
 			// Only handle active tab changes if we're in side panel mode, not iframe mode
 			if (!isIframe) {
+				fieldRefresh++;
+				setClipFieldsReady(false);
 				currentTabId = request.tabId;
 				if (request.isRestrictedUrl) {
 					showError('pageCannotBeClipped');
@@ -291,6 +287,7 @@ function setupMessageListeners() {
 		} else if (request.action === "highlighterModeChanged") {
 			// This message is now handled by checkHighlighterModeState
 		}
+		return undefined;
 	});
 }
 
@@ -480,15 +477,7 @@ function setupEventListeners(tabId: number) {
 	const saveDownloadsButton = document.getElementById('save-downloads');
 
 	if (copyContentButton) {
-		copyContentButton.addEventListener('click', async () => {
-			const properties = getPropertiesFromDOM();
-
-			const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
-			const frontmatter = await generateFrontmatter(properties);
-			const fileContent = frontmatter + noteContentField.value;
-
-			await copyToClipboard(fileContent);
-		});
+		copyContentButton.addEventListener('click', copyContent);
 	}
 
 	if (saveDownloadsButton) {
@@ -499,6 +488,7 @@ function setupEventListeners(tabId: number) {
 	if (shareButtons) {
 		shareButtons.forEach(button => {
 			button.addEventListener('click', async (e) => {
+				if (!clipFieldsReady) return;
 				// Get content synchronously
 				const properties = getPropertiesFromDOM();
 
@@ -643,7 +633,7 @@ function clearError(): void {
 
 	if (errorMessage && clipper) {
 		errorMessage.style.display = 'none';
-		clipper.style.display = 'block';
+		clipper.style.removeProperty('display');
 
 		document.body.classList.remove('has-error');
 	}
@@ -673,7 +663,15 @@ async function waitForInterpreter(interpretBtn: HTMLButtonElement): Promise<void
 	});
 }
 
+function setClipFieldsReady(ready: boolean): void {
+	clipFieldsReady = ready;
+	const button = document.querySelector<HTMLButtonElement>('#clip-btn');
+	if (button) button.disabled = !ready || clipInProgress;
+}
+
 async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebuildSkeleton = true }: { checkTemplateTriggers?: boolean; rebuildSkeleton?: boolean } = {}) {
+	const refresh = ++fieldRefresh;
+	setClipFieldsReady(false);
 	if (templates.length === 0) {
 		console.warn('No templates available');
 		showError('noTemplates');
@@ -682,6 +680,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 
 	try {
 		const tab = await getTabInfo(tabId);
+		if (refresh !== fieldRefresh) return;
 		if (!tab.url || isBlankPage(tab.url)) {
 			showError('pageCannotBeClipped');
 			return;
@@ -706,6 +705,10 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			};
 
 			const matchedTemplate = await findMatchingTemplate(tab.url, getSchemaOrgData);
+			if (refresh !== fieldRefresh) {
+				await extractionPromise;
+				return;
+			}
 			if (matchedTemplate) {
 				console.log('Matched template:', matchedTemplate);
 				currentTemplate = matchedTemplate;
@@ -719,6 +722,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 		}
 
 		const extractedData = await extractionPromise;
+		if (refresh !== fieldRefresh) return;
 		if (extractedData) {
 			const currentUrl = tab.url;
 
@@ -741,18 +745,20 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 				extractedData.language || '',
 				extractedData.metaTags
 			);
+			if (refresh !== fieldRefresh) return;
 			if (initializedContent) {
-				currentVariables = initializedContent.currentVariables;
-				console.log('Updated currentVariables:', currentVariables);
-				await fillTemplateFieldValues(
+				const filled = await fillTemplateFieldValues(
+					refresh,
 					tabId,
 					currentTemplate,
-					initializedContent.currentVariables,
-					extractedData.schemaOrgData
+					initializedContent.currentVariables
 				);
+				if (!filled || refresh !== fieldRefresh) return;
 
 				// Update variables panel if it's open
 				updateVariablesPanel(currentTemplate, currentVariables);
+				clearError();
+				setClipFieldsReady(true);
 			} else {
 				throw new Error('Unable to initialize page content.');
 			}
@@ -760,6 +766,7 @@ async function refreshFields(tabId: number, { checkTemplateTriggers = true, rebu
 			throw new Error('Unable to extract page content.');
 		}
 	} catch (error) {
+		if (refresh !== fieldRefresh) return;
 		console.error('Error refreshing fields:', error);
 		const errorMessage = error instanceof Error ? error.message : 'An unknown error occurred';
 		showError(errorMessage);
@@ -928,26 +935,24 @@ function buildTemplateFieldsSkeleton(template: Template | null) {
 	}
 }
 
-async function fillTemplateFieldValues(currentTabId: number, template: Template | null, variables: { [key: string]: string }, schemaOrgData?: any) {
-	if (!template) return;
+async function fillTemplateFieldValues(refresh: number, currentTabId: number, template: Template | null, variables: { [key: string]: string }): Promise<boolean> {
+	if (!template || !Array.isArray(template.properties)) return false;
 
 	const currentUrl = currentTabId ? (await getTabInfo(currentTabId)).url || '' : '';
-
-	currentVariables = variables;
-
-	if (!Array.isArray(template.properties)) return;
 
 	// Compile all templates in parallel
 	const [compiledPropertyValues, formattedNoteName, formattedPath, formattedContent] = await Promise.all([
 		Promise.all(template.properties.map(property =>
-			memoizedCompileTemplate(currentTabId!, unescapeValue(property.value), variables, currentUrl)
+			memoizedCompileTemplate(currentTabId, unescapeValue(property.value), variables, currentUrl, refresh)
 		)),
-		memoizedCompileTemplate(currentTabId!, template.noteNameFormat, variables, currentUrl),
-		memoizedCompileTemplate(currentTabId!, template.path, variables, currentUrl),
+		memoizedCompileTemplate(currentTabId, template.noteNameFormat, variables, currentUrl, refresh),
+		memoizedCompileTemplate(currentTabId, template.path, variables, currentUrl, refresh),
 		template.noteContentFormat
-			? memoizedCompileTemplate(currentTabId!, template.noteContentFormat, variables, currentUrl)
+			? memoizedCompileTemplate(currentTabId, template.noteContentFormat, variables, currentUrl, refresh)
 			: Promise.resolve('')
 	]);
+	if (refresh !== fieldRefresh) return false;
+	currentVariables = variables;
 
 	// Fill property values into existing DOM elements
 	for (let i = 0; i < template.properties.length; i++) {
@@ -1019,6 +1024,7 @@ async function fillTemplateFieldValues(currentTabId: number, template: Template 
 		const replacedTemplate = await getReplacedTemplate(template, variables, currentTabId!, currentUrl);
 		debugLog('Variables', 'Current template with replaced variables:', JSON.stringify(replacedTemplate, null, 2));
 	}
+	return true;
 }
 
 function updateDestinationSummary() {
@@ -1262,6 +1268,7 @@ export async function copyToClipboard(content: string) {
 }
 
 async function handleSaveToDownloads() {
+	if (!clipFieldsReady) return;
 	try {
 		const noteNameField = document.getElementById('note-name-field') as HTMLInputElement;
 		const pathField = document.getElementById('path-name-field') as HTMLInputElement;
@@ -1385,7 +1392,8 @@ function closeAfterSuccess() {
 }
 
 async function handleClipObsidian(forceOpen = false): Promise<void> {
-	if (!currentTemplate || clipInProgress) return;
+	if (!clipFieldsReady || !currentTemplate || clipInProgress) return;
+	const refresh = fieldRefresh;
 
 	const vaultDropdown = document.getElementById('vault-select') as HTMLSelectElement;
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
@@ -1412,6 +1420,8 @@ async function handleClipObsidian(forceOpen = false): Promise<void> {
 			}
 		}
 
+		if (refresh !== fieldRefresh) return;
+
 		// Gather content
 		const properties = getPropertiesFromDOM();
 
@@ -1426,6 +1436,7 @@ async function handleClipObsidian(forceOpen = false): Promise<void> {
 
 		const aggregate = (document.getElementById('qiaomu-rss-enabled') as HTMLInputElement | null)?.checked === true;
 		const tabInfo = await getCurrentTabInfo();
+		if (refresh !== fieldRefresh) return;
 		if (nativeLocalSave && !forceOpen) {
 			const localSaved = await syncLocalClip({ requestId: crypto.randomUUID(), content: fileContent, name: `${sanitizeFileName(noteNameField?.value || 'Untitled')}.md`, folder: pathField?.value || '', vault: selectedVault, behavior: currentTemplate.behavior });
 			const rssSaved = aggregate ? await syncQiaomuClip({ url: tabInfo.url, title: noteNameField?.value || tabInfo.title || t('剪藏'), markdown: noteContentField.value, image: tabInfo.image }) : true;
@@ -1452,7 +1463,7 @@ async function handleClipObsidian(forceOpen = false): Promise<void> {
 		showError('failedToSaveFile');
 	} finally {
 		clipInProgress = false;
-		if (clipButton) clipButton.disabled = false;
+		if (clipButton) clipButton.disabled = !clipFieldsReady;
 	}
 }
 
@@ -1493,6 +1504,7 @@ function getActionIcon(actionType: string): string {
 }
 
 async function copyContent() {
+	if (!clipFieldsReady) return;
 	const properties = getPropertiesFromDOM();
 
 	const noteContentField = document.getElementById('note-content-field') as HTMLTextAreaElement;
@@ -1510,7 +1522,7 @@ function setupCompactPopup() {
     let writing = false, articlePreview: ClipPreview | undefined;
     writeArticle.addEventListener('click', async event => {
         event.preventDefault();
-        if (writing || !currentTemplate || !currentTabId) return;
+        if (!clipFieldsReady || writing || !currentTemplate || !currentTabId) return;
         writing = true; writeArticle.setAttribute('aria-disabled', 'true');
         try {
             const { extractedArticleSource, openClipArticle } = await import('../write/source-import');
@@ -1589,7 +1601,7 @@ function setupCompactPopup() {
         document.getElementById('open-editor')?.click();
     });
     document.getElementById('open-editor')?.addEventListener('click', async () => {
-        if (!currentTemplate) return;
+        if (!clipFieldsReady || !currentTemplate) return;
         const button = document.getElementById('open-editor') as HTMLButtonElement;
         button.disabled = true;
         try {
@@ -1619,7 +1631,7 @@ function setupCompactPopup() {
         // On a video or audio page, Read opens the study player, exactly as the triple-press and the toolbar icon do.
         const study = await browser.runtime.sendMessage({ action: 'qiaomuOpenStudy' }).catch(() => undefined) as { opened?: boolean } | undefined;
         if (study?.opened) { void browser.runtime.sendMessage({ action: 'closeIframe' }).catch(() => {}); window.close(); return; }
-        if (!currentTemplate) return;
+        if (!clipFieldsReady || !currentTemplate) return;
         const button = document.getElementById('preview-clip') as HTMLButtonElement;
         button.disabled = true;
         try {

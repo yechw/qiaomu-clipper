@@ -269,6 +269,10 @@ declare global {
 				// Parse the document's HTML
 				const doc = parser.parseFromString(document.documentElement.outerHTML, 'text/html');
 
+				// Defuddle has already extracted the content. Its shadow DOM
+				// snapshots can include other extensions' entire interfaces.
+				doc.querySelectorAll('[data-defuddle-shadow]').forEach(el => el.removeAttribute('data-defuddle-shadow'));
+
 				// Remove all script and style elements
 				doc.querySelectorAll('script, style').forEach(el => el.remove());
 
